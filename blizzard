@@ -1,0 +1,826 @@
+#! /usr/bin/env python3
+
+# Builds installed Blizzard games (StarCraft era) from their original media
+# without running Blizzard's installer or patcher:
+# - install: copies the files an installer script (.ins) in the CD's
+#   INSTALL.EXE (an MPQ archive) lists
+# - patch: applies an official patch (SC-1170.exe, ...)
+# - starcraft-key: writes StarCraft's CD key files
+# Run `blizzard --help` for the commands.
+
+import argparse
+import os
+import re
+import struct
+import sys
+import zlib
+
+
+# MPQ archives (reader enough for StarCraft-era archives)
+
+MPQ_FILE_IMPLODE = 0x100
+MPQ_FILE_COMPRESS = 0x200
+MPQ_FILE_ENCRYPTED = 0x10000
+MPQ_FILE_FIX_KEY = 0x20000
+MPQ_FILE_SINGLE_UNIT = 0x1000000
+MPQ_FILE_SECTOR_CRC = 0x4000000
+MPQ_FILE_EXISTS = 0x80000000
+
+
+def mpq_crypt_table():
+    table = [0] * 0x500
+    seed = 0x00100001
+    for i in range(0x100):
+        index = i
+        for _ in range(5):
+            seed = (seed * 125 + 3) % 0x2AAAAB
+            high = (seed & 0xFFFF) << 16
+            seed = (seed * 125 + 3) % 0x2AAAAB
+            table[index] = high | (seed & 0xFFFF)
+            index += 0x100
+    return table
+MPQ_CRYPT_TABLE = mpq_crypt_table()
+
+
+def mpq_hash(name, hash_type):
+    seed1, seed2 = 0x7FED7FED, 0xEEEEEEEE
+    for c in name.upper().encode('latin-1'):
+        seed1 = (MPQ_CRYPT_TABLE[(hash_type << 8) + c] ^ (seed1 + seed2)) & 0xFFFFFFFF
+        seed2 = (c + seed1 + seed2 + (seed2 << 5) + 3) & 0xFFFFFFFF
+    return seed1
+
+
+def mpq_decrypt(data, key):
+    count = len(data) // 4
+    values = struct.unpack_from('<{}I'.format(count), data)
+    out = []
+    seed = 0xEEEEEEEE
+    for value in values:
+        seed = (seed + MPQ_CRYPT_TABLE[0x400 + (key & 0xFF)]) & 0xFFFFFFFF
+        value ^= (key + seed) & 0xFFFFFFFF
+        out.append(value)
+        key = ((((~key) << 21) + 0x11111111) & 0xFFFFFFFF) | (key >> 11)
+        seed = (value + seed + (seed << 5) + 3) & 0xFFFFFFFF
+    return struct.pack('<{}I'.format(count), *out) + data[count * 4:]
+
+
+# PKWare DCL "explode", ported from zlib's contrib/blast/blast.c
+BLAST_LITLEN = [
+    11, 124, 8, 7, 28, 7, 188, 13, 76, 4, 10, 8, 12, 10, 12, 10, 8, 23, 8,
+    9, 7, 6, 7, 8, 7, 6, 55, 8, 23, 24, 12, 11, 7, 9, 11, 12, 6, 7, 22, 5,
+    7, 24, 6, 11, 9, 6, 7, 22, 7, 11, 38, 7, 9, 8, 25, 11, 8, 11, 9, 12,
+    8, 12, 5, 38, 5, 38, 5, 11, 7, 5, 6, 21, 6, 10, 53, 8, 7, 24, 10, 27,
+    44, 253, 253, 253, 252, 252, 252, 13, 12, 45, 12, 45, 12, 61, 12, 45,
+    44, 173]
+BLAST_LENLEN = [2, 35, 36, 53, 38, 23]
+BLAST_DISTLEN = [2, 20, 53, 230, 247, 151, 248]
+BLAST_BASE = [3, 2, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 40, 72, 136, 264]
+BLAST_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+
+
+def blast_construct(rep):
+    lengths = []
+    for r in rep:
+        lengths += [r & 15] * ((r >> 4) + 1)
+    count = [0] * 14
+    for length in lengths:
+        count[length] += 1
+    offs = [0] * 14
+    for i in range(1, 13):
+        offs[i + 1] = offs[i] + count[i]
+    symbol = [0] * len(lengths)
+    for sym, length in enumerate(lengths):
+        if length:
+            symbol[offs[length]] = sym
+            offs[length] += 1
+    return count, symbol
+BLAST_LITCODE = blast_construct(BLAST_LITLEN)
+BLAST_LENCODE = blast_construct(BLAST_LENLEN)
+BLAST_DISTCODE = blast_construct(BLAST_DISTLEN)
+
+
+def explode(data):
+    pos = 2
+    bitbuf = 0
+    bitcnt = 0
+    out = bytearray()
+
+    def bits(need):
+        nonlocal pos, bitbuf, bitcnt
+        while bitcnt < need:
+            bitbuf |= data[pos] << bitcnt
+            pos += 1
+            bitcnt += 8
+        value = bitbuf & ((1 << need) - 1)
+        bitbuf >>= need
+        bitcnt -= need
+        return value
+
+    def decode(huffman):
+        count, symbol = huffman
+        code = first = index = 0
+        for length in range(1, 14):
+            code |= bits(1) ^ 1
+            c = count[length]
+            if code < first + c:
+                return symbol[index + code - first]
+            index += c
+            first = (first + c) << 1
+            code <<= 1
+        raise ValueError('explode: invalid code')
+
+    coded_literals = data[0]
+    dict_bits = data[1]
+    if coded_literals > 1 or dict_bits < 4 or dict_bits > 6:
+        raise ValueError('explode: invalid header')
+    while True:
+        if bits(1):
+            symbol = decode(BLAST_LENCODE)
+            length = BLAST_BASE[symbol] + bits(BLAST_EXTRA[symbol])
+            if length == 519:
+                break
+            shift = 2 if length == 2 else dict_bits
+            dist = (decode(BLAST_DISTCODE) << shift) + bits(shift) + 1
+            for _ in range(length):
+                out.append(out[-dist])
+        else:
+            out.append(decode(BLAST_LITCODE) if coded_literals else bits(8))
+    return bytes(out)
+
+
+class MpqArchive:
+    def __init__(self, path):
+        self.file = open(path, 'rb')
+        self.offset = 0
+        while True:
+            self.file.seek(self.offset)
+            header = self.file.read(32)
+            if len(header) < 32:
+                raise ValueError('no MPQ header found in {}'.format(path))
+            if header[:4] == b'MPQ\x1a':
+                break
+            self.offset += 512
+        (_, _, _, sector_shift, hash_pos, block_pos, hash_count, block_count) = struct.unpack_from('<IIHHIIII', header, 4)
+        self.sector_size = 512 << sector_shift
+        self.file.seek(self.offset + hash_pos)
+        hashes = mpq_decrypt(self.file.read(hash_count * 16), mpq_hash('(hash table)', 3))
+        self.file.seek(self.offset + block_pos)
+        blocks = mpq_decrypt(self.file.read(block_count * 16), mpq_hash('(block table)', 3))
+        self.blocks = [struct.unpack_from('<IIII', blocks, i * 16) for i in range(block_count)]
+        self.hashes = {}
+        self.hash_entries = []
+        for i in range(hash_count):
+            name1, name2, locale, _, block = struct.unpack_from('<IIHHI', hashes, i * 16)
+            if block < block_count:
+                self.hashes.setdefault((name1, name2), block)
+                self.hash_entries.append((name1, name2, locale, block))
+
+    def block(self, name):
+        index = self.hashes.get((mpq_hash(name, 1), mpq_hash(name, 2)))
+        if index is None or not self.blocks[index][3] & 0x80000000:
+            return None
+        return self.blocks[index]
+
+    def has(self, name):
+        return self.block(name) is not None
+
+    def names(self):
+        if not self.has('(listfile)'):
+            return []
+        text = self.read('(listfile)').decode('latin-1')
+        return [n for n in re.split(r'[;\r\n]+', text) if n]
+
+    def decompress(self, data, flags):
+        if flags & MPQ_FILE_IMPLODE:
+            return explode(data)
+        if data[0] == 0x08:
+            return explode(data[1:])
+        if data[0] == 0x02:
+            return zlib.decompress(data[1:])
+        raise ValueError('unsupported MPQ compression {:#x}'.format(data[0]))
+
+    def detect_key(self, block):
+        pos, packed_size, size, flags = block
+        self.file.seek(self.offset + pos)
+        enc0, enc1 = struct.unpack('<II', self.file.read(8))
+        count = (size + self.sector_size - 1) // self.sector_size + 1
+        if flags & MPQ_FILE_SECTOR_CRC:
+            count += 1
+        dec0 = count * 4
+        temp = (enc0 ^ dec0) - 0xEEEEEEEE
+        for i in range(256):
+            key1 = (temp - MPQ_CRYPT_TABLE[0x400 + i]) & 0xFFFFFFFF
+            if key1 & 0xFF != i:
+                continue
+            dec = struct.unpack('<II', mpq_decrypt(struct.pack('<II', enc0, enc1), key1))
+            if dec[0] == dec0 and dec0 < dec[1] <= dec0 + self.sector_size + 64:
+                return (key1 + 1) & 0xFFFFFFFF
+        return None
+
+    def file_key(self, name, block):
+        key = 0
+        if block[3] & MPQ_FILE_ENCRYPTED:
+            key = mpq_hash(name.split('\\')[-1], 3)
+            if block[3] & MPQ_FILE_FIX_KEY:
+                key = ((key + block[0]) ^ block[2]) & 0xFFFFFFFF
+        return key
+
+    def read(self, name):
+        block = self.block(name)
+        if block is None:
+            raise KeyError(name)
+        return self.read_block(block, self.file_key(name, block))
+
+    def entries(self):
+        # (name, locale, data) of every file named in the listfile, in each of its locales
+        names = {(mpq_hash(n, 1), mpq_hash(n, 2)): n for n in self.names()}
+        for name1, name2, locale, index in self.hash_entries:
+            name = names.get((name1, name2))
+            block = self.blocks[index]
+            if name and name != '(listfile)' and block[3] & MPQ_FILE_EXISTS:
+                yield name, locale, self.read_block(block, self.file_key(name, block))
+
+    def text_blocks(self):
+        # unnamed text files (e.g. a patch's scripts and file lists), as lists of lines
+        for block in self.blocks:
+            if not block[3] & MPQ_FILE_EXISTS or block[2] > 1 << 20:
+                continue
+            key = self.detect_key(block) if block[3] & MPQ_FILE_ENCRYPTED else 0
+            if key is None:
+                continue
+            try:
+                yield self.read_block(block, key).decode('latin-1').replace('\r', '').split('\n')
+            except Exception:
+                continue
+
+    def close(self):
+        self.file.close()
+
+    def read_block(self, block, key):
+        pos, packed_size, size, flags = block
+        self.file.seek(self.offset + pos)
+        raw = self.file.read(packed_size)
+
+        compressed = flags & (MPQ_FILE_IMPLODE | MPQ_FILE_COMPRESS)
+        if flags & MPQ_FILE_SINGLE_UNIT or not compressed:
+            sectors = [(0, packed_size)] if flags & MPQ_FILE_SINGLE_UNIT else \
+                [(i, min(i + self.sector_size, packed_size)) for i in range(0, packed_size, self.sector_size)]
+        else:
+            count = (size + self.sector_size - 1) // self.sector_size + 1
+            if flags & MPQ_FILE_SECTOR_CRC:
+                count += 1
+            table = raw[:count * 4]
+            if flags & MPQ_FILE_ENCRYPTED:
+                table = mpq_decrypt(table, (key - 1) & 0xFFFFFFFF)
+            offsets = struct.unpack('<{}I'.format(count), table)
+            n = (size + self.sector_size - 1) // self.sector_size
+            sectors = [(offsets[i], offsets[i + 1]) for i in range(n)]
+
+        out = bytearray()
+        for i, (start, end) in enumerate(sectors):
+            data = raw[start:end]
+            if flags & MPQ_FILE_ENCRYPTED:
+                data = mpq_decrypt(data, (key + i) & 0xFFFFFFFF)
+            expected = min(self.sector_size, size - len(out)) if not flags & MPQ_FILE_SINGLE_UNIT else size
+            if compressed and len(data) < expected:
+                data = self.decompress(data, flags)
+            out += data
+        return bytes(out[:size])
+
+
+# MPQ (format version 0) writer. Files are stored uncompressed and
+# unencrypted, in the order given, so the output only depends on the input.
+
+def mpq_encrypt(data, key):
+    count = len(data) // 4
+    values = struct.unpack_from('<{}I'.format(count), data)
+    out = []
+    seed = 0xEEEEEEEE
+    for value in values:
+        seed = (seed + MPQ_CRYPT_TABLE[0x400 + (key & 0xFF)]) & 0xFFFFFFFF
+        out.append(value ^ ((key + seed) & 0xFFFFFFFF))
+        key = ((((~key) << 21) + 0x11111111) & 0xFFFFFFFF) | (key >> 11)
+        seed = (value + seed + (seed << 5) + 3) & 0xFFFFFFFF
+    return struct.pack('<{}I'.format(count), *out) + data[count * 4:]
+
+
+def write_mpq(path, files, listfile=True, sector_shift=3):
+    """files: list of (name, locale, data)."""
+    files = list(files)
+    if listfile:
+        names = sorted({name for name, _, _ in files}, key=lambda n: (n.lower(), n))
+        files.append(('(listfile)', 0, ''.join(n + '\r\n' for n in names).encode('latin-1')))
+
+    hash_count = 16
+    while hash_count < len(files) * 2:
+        hash_count *= 2
+
+    body = bytearray()
+    blocks = []
+    for name, locale, data in files:
+        blocks.append((32 + len(body), len(data), len(data), MPQ_FILE_EXISTS))
+        body += data
+
+    table = [(0xFFFFFFFF, 0xFFFFFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF)] * hash_count
+    for index, (name, locale, _) in enumerate(files):
+        slot = mpq_hash(name, 0) & (hash_count - 1)
+        while table[slot][4] != 0xFFFFFFFF:
+            slot = (slot + 1) & (hash_count - 1)
+        table[slot] = (mpq_hash(name, 1), mpq_hash(name, 2), locale, 0, index)
+
+    hash_data = b''.join(struct.pack('<IIHHI', *entry) for entry in table)
+    block_data = b''.join(struct.pack('<IIII', *entry) for entry in blocks)
+    hash_pos = 32 + len(body)
+    block_pos = hash_pos + len(hash_data)
+    size = block_pos + len(block_data)
+    header = struct.pack('<4sIIHHIIII', b'MPQ\x1a', 32, size, 0, sector_shift,
+                         hash_pos, block_pos, hash_count, len(blocks))
+    with open(path, 'wb') as f:
+        f.write(header)
+        f.write(body)
+        f.write(mpq_encrypt(hash_data, mpq_hash('(hash table)', 3)))
+        f.write(mpq_encrypt(block_data, mpq_hash('(block table)', 3)))
+
+
+# bnupdate patches, ported from bnupdate.exe 0x40af80
+#
+# Each patch file starts with a 24-byte header:
+#   u16 header size (0x18), u8 version (4), u8 type (1 = complete file, 0 = diff),
+#   u32 crc32 of the original, u32 original size, u32 new size, u64 FILETIME
+# A diff body is u32 len_a, u32 len_b, then section A (copy/insert ops building
+# the output) and section B (16-bit corrections added to the output).
+
+class PatchError(Exception):
+    pass
+
+
+def bnpatch_header(data):
+    if len(data) < 24:
+        raise PatchError('patch too short')
+    size, version, kind, crc, old_size, new_size = struct.unpack_from('<HBBIII', data)
+    if size != 0x18 or version != 4:
+        raise PatchError('unknown patch header')
+    return kind, crc, old_size, new_size
+
+
+def bnpatch_number(data, pos, signed):
+    b = data[pos]
+    if b < 0x80:
+        value, bits, length = b & 0x7F, 7, 1
+    elif not b & 0x40:
+        value, bits, length = (b & 0x3F) | data[pos + 1] << 6, 14, 2
+    else:
+        value = (b & 0x1F) | data[pos + 1] << 5 | data[pos + 2] << 13
+        bits, length = 21, 3
+        if b & 0x20:
+            value |= data[pos + 3] << 21
+            bits, length = 29, 4
+    if signed and value & (1 << (bits - 1)):
+        value -= 1 << bits
+    return value, pos + length
+
+
+def bnpatch_apply(patch, old):
+    kind, crc, old_size, new_size = bnpatch_header(patch)
+    if kind == 0 and (len(old) != old_size or zlib.crc32(old) != crc):
+        raise PatchError('original does not match the patch')
+    if kind == 1:
+        return patch[24:24 + new_size]
+    if kind != 0:
+        raise PatchError('unsupported patch type %d' % kind)
+
+    len_a, len_b = struct.unpack_from('<II', patch, 24)
+    ops = patch[32:32 + len_a]
+    fixes = patch[32 + len_a:32 + len_a + len_b]
+
+    # the source for word-delta copies: each 16-bit word minus the one before it
+    delta = bytearray(old)
+    for i in range(len(delta) - 2, 1, -2):
+        word = struct.unpack_from('<H', delta, i)[0] - struct.unpack_from('<H', old, i - 2)[0]
+        struct.pack_into('<H', delta, i, word & 0xFFFF)
+
+    out = bytearray(new_size + 1)
+    pos = src = dst = 0
+    while pos < len(ops):
+        word = struct.unpack_from('<H', ops, pos)[0]
+        op, count = word & 0xC000, word & 0x3FFF
+        pos += 2
+        if op in (0x4000, 0x8000):
+            jump, pos = bnpatch_number(ops, pos, True)
+            src += jump
+        if op == 0x0000:
+            out[dst:dst + count] = ops[pos:pos + count]
+            pos += count
+        elif op == 0x4000:
+            out[dst:dst + count] = old[src:src + count]
+        elif op == 0x8000:
+            for i in range(0, count, 2):
+                prev = struct.unpack_from('<H', out, dst + i - 2)[0] if dst + i >= 2 else 0
+                word = (struct.unpack_from('<H', delta, src + i)[0] + prev) & 0xFFFF
+                struct.pack_into('<H', out, dst + i, word)
+        else:
+            out[dst:dst + count] = bytes(count)
+        src += count
+        dst += count
+
+    def add(offset, value):
+        word = (struct.unpack_from('<H', out, offset)[0] + value) & 0xFFFF
+        struct.pack_into('<H', out, offset, word)
+
+    value, pos = bnpatch_number(fixes, 0, True)
+    first = True
+    while True:
+        if not first:
+            step, pos = bnpatch_number(fixes, pos, False)
+            if step == 0:
+                break
+            value += step
+        elif value == 0:
+            first = False
+            continue
+        first = False
+        offset, pos = bnpatch_number(fixes, pos, False)
+        add(offset, value)
+        while True:
+            step, pos = bnpatch_number(fixes, pos, False)
+            if step == 0:
+                break
+            offset += step
+            add(offset, value)
+
+    return bytes(out[:new_size])
+
+
+# StarCraft key files: Blizzard's "EncryptKey"/"EncryptFile" format used for
+# font.gid, font.clh, font.ccd and the fonts, ported from StarCraft.exe 1.17
+# (functions 0x411c40/0x4119f0). IDEA on every 8th 64-byte chunk plus a
+# SHA-1-like keystream and checksum.
+
+M32 = 0xFFFFFFFF
+
+
+def msvc_rand_bytes(seed, count, skip_zero=False):
+    out = bytearray()
+    while len(out) < count:
+        seed = (seed * 214013 + 2531011) & M32
+        value = (seed >> 16) & 0x7FFF & 0xFF
+        if skip_zero and value == 0:
+            continue
+        out.append(value)
+    return bytes(out)
+
+
+def sar(x, n):
+    x &= M32
+    if x & 0x80000000:
+        x -= 1 << 32
+    return (x >> n) & M32
+
+
+def brol(x, n):
+    # rotate as compiled in StarCraft: the right shift is arithmetic
+    return ((x << n) & M32) | sar(x, 32 - n)
+
+
+def bsha_compress(state, block):
+    w = list(struct.unpack('<16I', block))
+    for i in range(16, 80):
+        w.append(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16])
+    a, b, c, d, e = state
+    for i in range(80):
+        if i < 20:
+            f, k = (b & c) | (~b & d), 0x5A827999
+        elif i < 40:
+            f, k = b ^ c ^ d, 0x6ED9EBA1
+        elif i < 60:
+            f, k = (b & c) | (b & d) | (c & d), 0x8F1BBCDC
+        else:
+            f, k = b ^ c ^ d, 0xCA62C1D6
+        t = (brol(a, 5) + (f & M32) + e + k + w[i]) & M32
+        a, b, c, d, e = t, a, brol(b, 30), c, d
+    return [(x + y) & M32 for x, y in zip(state, (a, b, c, d, e))]
+BSHA_INIT = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+
+
+def idea_mul(a, b):
+    if a == 0:
+        return (0x10001 - b) & 0xFFFF
+    if b == 0:
+        return (0x10001 - a) & 0xFFFF
+    p = a * b
+    lo, hi = p & 0xFFFF, p >> 16
+    return (lo - hi + (lo < hi)) & 0xFFFF
+
+
+def idea_encrypt_key(key):
+    z = list(struct.unpack('<8H', key))
+    while len(z) < 52:
+        i = len(z)
+        base = (i // 8) * 8 - 8
+        j = i % 8
+        z.append(((z[base + (j + 1) % 8] << 9) | (z[base + (j + 2) % 8] >> 7)) & 0xFFFF)
+    return z
+
+
+def idea_block(block, z):
+    x1, x2, x3, x4 = struct.unpack('<4H', block)
+    k = 0
+    for _ in range(8):
+        x1 = idea_mul(x1, z[k]); x2 = (x2 + z[k + 1]) & 0xFFFF
+        x3 = (x3 + z[k + 2]) & 0xFFFF; x4 = idea_mul(x4, z[k + 3])
+        t2 = idea_mul(x1 ^ x3, z[k + 4])
+        t1 = idea_mul((t2 + (x2 ^ x4)) & 0xFFFF, z[k + 5])
+        t2 = (t1 + t2) & 0xFFFF
+        x1 ^= t1; x4 ^= t2; t2 ^= x2; x2 = x3 ^ t1; x3 = t2
+        k += 6
+    return struct.pack('<4H', idea_mul(x1, z[48]), (x3 + z[49]) & 0xFFFF,
+                       (x2 + z[50]) & 0xFFFF, idea_mul(x4, z[51]))
+
+
+def key_setup(key):
+    material = bytearray(msvc_rand_bytes(0x4FA7, 0x70))
+    keyblock = bytearray()
+    i = 0
+    while len(keyblock) < 64:
+        if i >= len(key) or key[i] == 0:
+            i = 0
+        keyblock.append(key[i] if key else 0)
+        i += 1
+    digest = struct.pack('<5I', *bsha_compress(BSHA_INIT, bytes(keyblock)))
+    for i in range(len(material)):
+        material[i] ^= digest[i % 20]
+    enc_key = idea_encrypt_key(bytes(material[:16]))
+    state = bsha_compress(BSHA_INIT, bytes(material[48:112]))
+    return enc_key, state
+
+
+def key_encrypt(data, key):
+    enc_key, state = key_setup(key)
+    chunks = max(1, (len(data) + 63) // 64)
+    padded = data + bytes(chunks * 64 - len(data))
+    out = bytearray()
+    for n in range(chunks):
+        plain = padded[n * 64:(n + 1) * 64]
+        d = struct.pack('<5I', *state)
+        chunk = bytes((plain[j] + d[(63 - j) % 20]) & 0xFF for j in range(64))
+        if n % 8 == 0:
+            chunk = b''.join(idea_block(chunk[i:i + 8], enc_key) for i in range(0, 64, 8))
+        if n % 16 == 0:
+            state = bsha_compress(state, plain)
+        out += chunk
+    last = len(data) - (chunks - 1) * 64
+    return bytes(out) + struct.pack('<5I', *state)[:4] + bytes([0, last, 0, 0])
+
+
+FIXED_KEY = msvc_rand_bytes(0x150B, 19, skip_zero=True) + b'\0'
+
+
+# Game directories
+
+def game_path(game_dir, rel):
+    # match existing files and directories case-insensitively, as on Windows
+    path = game_dir
+    for part in rel.replace('/', '\\').split('\\'):
+        if os.path.isdir(path):
+            part = next((n for n in sorted(os.listdir(path)) if n.lower() == part.lower()), part)
+        path = os.path.join(path, part)
+    return path
+
+
+def write_file(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+        f.write(data)
+
+
+def game_archives(game_dir):
+    return [MpqArchive(os.path.join(game_dir, n)) for n in sorted(os.listdir(game_dir))
+            if n.lower().endswith('.mpq') and os.path.isfile(os.path.join(game_dir, n))]
+
+
+# Installer scripts
+
+INS_STATEMENT = re.compile(r'''
+    ^\s*String\s+(?P<var>\w+)\s*=\s*(?P<value>[^;]*);
+  | ^\s*FileBlock\s+(?P<src>[^=\n]+?)\s*=\s*(?P<dest>\S+)(?P<flags>[^{\n]*)\{(?P<body>[^}]*)\}
+  | ^\s*@(?P<include>\S+)
+''', re.MULTILINE | re.IGNORECASE | re.VERBOSE)
+
+
+def install(mpq_path, out_dir, script='SetupDat\\Inst_Files.ins'):
+    # Copies the files the installer script installs to $(InstallPath) into
+    # out_dir. Skipped: files the installer adds to an MPQ (backups, encrypted
+    # key files; see starcraft_key()), files the game creates, and files for
+    # other directories (e.g. the uninstaller in $(WinDir)).
+    archive = MpqArchive(mpq_path)
+    variables = {}
+
+    def expand(text):
+        text = re.sub(r'\$\((\w+)\)', lambda m: variables.get(m.group(1), m.group(0)), text)
+        return text.replace('"', '').strip()
+
+    def file_list(name):
+        text = archive.read(name).decode('latin-1')
+        return [l.strip().strip('"') for l in text.splitlines() if l.strip()]
+
+    def run(name):
+        text = re.sub(r'//[^\n]*', '', archive.read(name).decode('latin-1').replace('\r', ''))
+        for m in INS_STATEMENT.finditer(text):
+            if m.group('var'):
+                variables[m.group('var')] = expand(m.group('value'))
+            elif m.group('include'):
+                run(m.group('include'))
+            else:
+                dest = m.group('dest')
+                flags = m.group('flags').lower().split()
+                if not dest.startswith('$(InstallPath)') or 'created' in flags or 'creatempq' in flags:
+                    continue
+                src = expand(m.group('src'))
+                sub = expand(dest[len('$(InstallPath)'):]).strip('\\')
+                for line in m.group('body').splitlines():
+                    line = line.strip()
+                    names = file_list(line[1:]) if line.startswith('@') else [line] if line else []
+                    for n in names:
+                        data = archive.read(n if src == '.' else src + '\\' + n)
+                        write_file(game_path(out_dir, sub + '\\' + n if sub else n), data)
+
+    run(script)
+    archive.close()
+
+
+# Patches
+
+def bnupdate_lists(patch):
+    # Two unnamed text files list what a patch contains:
+    # - the patch_rt map, "path;stored name;locale": files\ paths are files in
+    #   the game directory, the rest goes into Patch_rt.mpq
+    # - the copy list, "path;$(InstallPath)\destination": among others, maps
+    #   stored as complete files under their base names
+    patch_rt, copy = None, None
+    for lines in patch.text_blocks():
+        rows = [l.split(';') for l in lines if l.count(';') == 2 and l.rsplit(';', 1)[1].startswith('0x')]
+        if len(rows) > 10 and patch_rt is None:
+            patch_rt = rows
+        rows = [l.split(';') for l in lines if ';$(InstallPath)\\' in l]
+        if len(rows) > 10 and copy is None:
+            copy = [(path, dest.split('\\', 1)[1]) for path, dest in rows]
+    if patch_rt is None or copy is None:
+        raise PatchError('no file lists found in the patch')
+    return patch_rt, copy
+
+
+def bnupdate(patch_path, game_dir):
+    # Applies a bnupdate patch to an installed game: patches its files, adds
+    # the maps from the patch's copy list and writes a new Patch_rt.mpq.
+    # Diffs are matched to their originals by crc: installed files, and files
+    # inside the game's MPQs (data archives, the CD archive, the old
+    # Patch_rt.mpq).
+    patch = MpqArchive(patch_path)
+    archives = game_archives(game_dir)
+    patch_rt, copy = bnupdate_lists(patch)
+
+    def original(path, crc):
+        if not path.lower().startswith('files\\') and os.path.isfile(game_path(game_dir, path)):
+            installed = game_path(game_dir, path)
+        else:
+            installed = game_path(game_dir, path.split('\\', 1)[1])
+        if os.path.isfile(installed):
+            with open(installed, 'rb') as f:
+                data = f.read()
+            if zlib.crc32(data) == crc:
+                return data
+        for a in archives:
+            for n in (path, 'files\\' + path.split('\\')[-1]):
+                if a.has(n):
+                    data = a.read(n)
+                    if zlib.crc32(data) == crc:
+                        return data
+        raise PatchError('no original for {}'.format(path))
+
+    def patched(stored, path):
+        data = patch.read(stored)
+        kind, crc, _, _ = bnpatch_header(data)
+        return bnpatch_apply(data, original(path, crc) if kind == 0 else b'')
+
+    files = {}
+    entries = {}
+    for path, stored, locale in patch_rt:
+        new = patched(stored, path)
+        if path.lower().startswith('files\\'):
+            files[path.split('\\', 1)[1]] = new
+        else:
+            # a few paths are listed twice (with identical data); keep one entry
+            entries[(path.lower(), int(locale, 16))] = (path, int(locale, 16), new)
+    # files\ rows of the copy list are also in the patch_rt map
+    for path, dest in copy:
+        stored = path.split('\\')[-1]
+        if not path.lower().startswith('files\\') and patch.has(stored):
+            files[dest] = patched(stored, dest)
+    # bnupdate also replaces the patch notes
+    if patch.has('patch.txt'):
+        files['patch.txt'] = patch.read('patch.txt')
+
+    for a in archives:
+        a.close()
+    patch.close()
+    for rel, data in files.items():
+        write_file(game_path(game_dir, rel), data)
+    # replaces the old one, which may be spelled differently (patch_rt.mpq from v1.05)
+    old_patch_rt = game_path(game_dir, 'Patch_rt.mpq')
+    if os.path.exists(old_patch_rt):
+        os.remove(old_patch_rt)
+    write_mpq(os.path.join(game_dir, 'Patch_rt.mpq'), entries.values())
+
+
+def mpq_add(path, files):
+    # rewrites the MPQ at path (if there is one) with files, a {name: data} dict, added
+    entries = {}
+    if os.path.isfile(path):
+        archive = MpqArchive(path)
+        for name, locale, data in archive.entries():
+            entries[(name.lower(), locale)] = (name, locale, data)
+        archive.close()
+    for name, data in files.items():
+        entries[(name.lower(), 0)] = (name, 0, data)
+    write_mpq(path, entries.values())
+
+
+# CD keys
+
+STARCRAFT_FONTS = ['font8', 'font10', 'font12', 'font14', 'font16', 'font16x', 'font32', 'font50']
+
+
+def starcraft_key_valid(key):
+    # 13 digits; the last one is a check digit over the first 12
+    if not re.fullmatch(r'\d{13}', key):
+        return False
+    x = 3
+    for c in key[:12]:
+        x += (2 * x) ^ int(c)
+    return x % 10 == int(key[12])
+
+
+def starcraft_key(key, name, game_dir):
+    # The installer encrypts font.gid, font.clh, font.ccd and the fonts into
+    # StarDat.mpq; they go into Patch_rt.mpq instead, so StarDat.mpq stays the
+    # CD's copy. The game needs these files, but doesn't check the key offline
+    # (only its format is checked here, to catch typos).
+    key = re.sub(r'[-\s]', '', key)
+    if not starcraft_key_valid(key):
+        raise ValueError('not a valid StarCraft CD key (13 digits, e.g. 1234-56789-0123); '
+                         'check it for typos')
+    key = key.encode('latin-1') + b'\0'
+    name = name.strip().encode('latin-1') + b'\0'
+
+    files = {'font\\font.gid': key_encrypt(key, FIXED_KEY),
+             'font\\font.clh': key_encrypt(name, FIXED_KEY),
+             'font\\font.ccd': key_encrypt(b'sgubon\0', key)}
+    archives = game_archives(game_dir)
+    for font in STARCRAFT_FONTS:
+        n = 'files\\font\\{}.fnt'.format(font)
+        archive = next((a for a in archives if a.has(n)), None)
+        if archive is None:
+            raise ValueError('{} not found in the game\'s MPQs'.format(n))
+        files['font\\{}.fnt'.format(font)] = key_encrypt(archive.read(n) + b'\0', key)
+    for a in archives:
+        a.close()
+    mpq_add(game_path(game_dir, 'Patch_rt.mpq'), files)
+
+
+# Command line
+
+def main():
+    parser = argparse.ArgumentParser(prog='blizzard', description=
+        'Install StarCraft-era Blizzard games from their original media, without '
+        'running Blizzard\'s installer or patcher.')
+    commands = parser.add_subparsers(dest='command', required=True)
+
+    p = commands.add_parser('install', help='copy the files the CD installer installs')
+    p.add_argument('installer', help='INSTALL.EXE from the CD (an MPQ archive)')
+    p.add_argument('game_dir', help='directory to install into')
+    p.add_argument('--script', default='SetupDat\\Inst_Files.ins',
+                   help='installer script listing the files (default: %(default)s)')
+
+    p = commands.add_parser('patch', help='apply an official bnupdate patch (e.g. SC-1170.exe)')
+    p.add_argument('patch', help='the patch executable')
+    p.add_argument('game_dir', help='installed game directory, patched in place')
+
+    p = commands.add_parser('starcraft-key', help='write StarCraft\'s CD key files into Patch_rt.mpq')
+    p.add_argument('key', help='CD key, e.g. 1234-56789-0123')
+    p.add_argument('name', help='owner name')
+    p.add_argument('game_dir', help='installed game directory')
+
+    args = parser.parse_args()
+    try:
+        if args.command == 'install':
+            install(args.installer, args.game_dir, args.script)
+        elif args.command == 'patch':
+            bnupdate(args.patch, args.game_dir)
+        elif args.command == 'starcraft-key':
+            starcraft_key(args.key, args.name, args.game_dir)
+    except (OSError, KeyError, ValueError, PatchError) as e:
+        sys.exit('blizzard: error: {}'.format(e))
+
+
+if __name__ == '__main__':
+    main()
