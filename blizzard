@@ -3,12 +3,14 @@
 # Builds installed Blizzard games (StarCraft era) from their original media
 # without running Blizzard's installer or patcher:
 # - install: copies the files an installer script (.ins) in the CD's
-#   INSTALL.EXE (an MPQ archive) lists
-# - patch: applies an official patch (SC-1170.exe, ...)
-# - starcraft-key: writes StarCraft's CD key files
+#   INSTALL.EXE (an MPQ archive) lists, or in the installer of a CD image
+#   (Warcraft III: setup.mpq)
+# - patch: applies an official patch (SC-1170.exe, War3ROC_126a_English.exe, ...)
+# - starcraft-key, warcraft3-key: write the games' CD key files
 # Run `blizzard --help` for the commands.
 
 import argparse
+import io
 import os
 import re
 import struct
@@ -150,7 +152,8 @@ def explode(data):
 
 class MpqArchive:
     def __init__(self, path):
-        self.file = open(path, 'rb')
+        # path: a file name, or a file object (a file in a CD image or in another MPQ)
+        self.file = open(path, 'rb') if isinstance(path, str) else path
         self.offset = 0
         while True:
             self.file.seek(self.offset)
@@ -345,9 +348,10 @@ def write_mpq(path, files, listfile=True, sector_shift=3):
 # bnupdate patches, ported from bnupdate.exe 0x40af80
 #
 # Each patch file starts with a 24-byte header:
-#   u16 header size (0x18), u8 version (4), u8 type (1 = complete file, 0 = diff),
-#   u32 crc32 of the original, u32 original size, u32 new size, u64 FILETIME
-# A diff body is u32 len_a, u32 len_b, then section A (copy/insert ops building
+#   u16 header size (0x18), u8 version (4), u8 type (1 = complete file, 0 = diff,
+#   2 = BSDIFF40 diff, 4 = RLE-packed BSDIFF40 diff), u32 crc32 of the original,
+#   u32 original size, u32 new size, u64 FILETIME
+# A type 0 body is u32 len_a, u32 len_b, then section A (copy/insert ops building
 # the output) and section B (16-bit corrections added to the output).
 
 class PatchError(Exception):
@@ -380,12 +384,65 @@ def bnpatch_number(data, pos, signed):
     return value, pos + length
 
 
+def unrle(data, size):
+    # each byte is a count: 0x80 | n - 1 copies the next n bytes, n - 1 writes n
+    # zeros; zeros at the end are left out
+    out = bytearray()
+    pos = 0
+    while len(out) < size and pos < len(data):
+        count = data[pos]
+        pos += 1
+        if count & 0x80:
+            out += data[pos:pos + (count & 0x7F) + 1]
+            pos += (count & 0x7F) + 1
+        else:
+            out += bytes(count + 1)
+    return bytes(out[:size]) + bytes(max(size - len(out), 0))
+
+
+def bsdiff_apply(diff, old, new_size):
+    # Warcraft III patches: BSDIFF40 with uncompressed blocks and control entries
+    # of three 32-bit values (diff length, extra length, seek in the original;
+    # the seek is sign-magnitude)
+    if diff[:8] != b'BSDIFF40':
+        raise PatchError('not a BSDIFF40 patch')
+    ctrl_len, diff_len, size = struct.unpack_from('<qqq', diff, 8)
+    if size != new_size:
+        raise PatchError('BSDIFF40 size does not match the patch header')
+    ctrl = diff[32:32 + ctrl_len]
+    added = diff[32 + ctrl_len:32 + ctrl_len + diff_len]
+    extra = diff[32 + ctrl_len + diff_len:]
+    out = bytearray()
+    pos = old_pos = added_pos = extra_pos = 0
+    while len(out) < new_size:
+        add_len, extra_len, seek = struct.unpack_from('<III', ctrl, pos)
+        pos += 12
+        if seek & 0x80000000:
+            seek = -(seek & 0x7FFFFFFF)
+        chunk = added[added_pos:added_pos + add_len]
+        if old_pos < 0 or old_pos + add_len > len(old):
+            source = bytes(old[i] if 0 <= i < len(old) else 0 for i in range(old_pos, old_pos + add_len))
+        else:
+            source = old[old_pos:old_pos + add_len]
+        out += bytes((a + b) & 0xFF for a, b in zip(chunk, source)) if any(chunk) else source
+        added_pos += add_len
+        old_pos += add_len
+        out += extra[extra_pos:extra_pos + extra_len]
+        extra_pos += extra_len
+        old_pos += seek
+    return bytes(out)
+
+
 def bnpatch_apply(patch, old):
     kind, crc, old_size, new_size = bnpatch_header(patch)
-    if kind == 0 and (len(old) != old_size or zlib.crc32(old) != crc):
+    if kind in (0, 2, 4) and (len(old) != old_size or zlib.crc32(old) != crc):
         raise PatchError('original does not match the patch')
     if kind == 1:
         return patch[24:24 + new_size]
+    if kind == 2:
+        return bsdiff_apply(patch[24:], old, new_size)
+    if kind == 4:
+        return bsdiff_apply(unrle(patch[28:], struct.unpack_from('<I', patch, 24)[0]), old, new_size)
     if kind != 0:
         raise PatchError('unsupported patch type %d' % kind)
 
@@ -575,6 +632,103 @@ def key_encrypt(data, key):
 FIXED_KEY = msvc_rand_bytes(0x150B, 19, skip_zero=True) + b'\0'
 
 
+# CD images (ISO 9660 with Joliet file names)
+
+class SubFile(io.RawIOBase):
+    # a read-only view of size bytes of file, starting at start
+    def __init__(self, file, start, size):
+        self.base, self.start, self.size, self.pos = file, start, size, 0
+
+    def readable(self):
+        return True
+
+    def seek(self, pos, whence=0):
+        self.pos = pos + (self.pos if whence == 1 else self.size if whence == 2 else 0)
+        return self.pos
+
+    def read(self, count=-1):
+        count = self.size - self.pos if count < 0 else min(count, self.size - self.pos)
+        self.base.seek(self.start + self.pos)
+        data = self.base.read(max(count, 0))
+        self.pos += len(data)
+        return data
+
+
+def is_cd_image(path):
+    with open(path, 'rb') as f:
+        f.seek(0x8001)
+        return f.read(5) == b'CD001'
+
+
+class CdImage:
+    def __init__(self, path):
+        self.file = open(path, 'rb')
+        self.files = {}
+        root = None
+        sector = 16
+        while True:
+            self.file.seek(sector * 2048)
+            descriptor = self.file.read(2048)
+            if len(descriptor) < 2048 or descriptor[1:6] != b'CD001' or descriptor[0] == 255:
+                break
+            if descriptor[0] == 2 and descriptor[88:91] in (b'%/@', b'%/C', b'%/E'):
+                root = descriptor[156:190]
+            sector += 1
+        if root is None:
+            raise ValueError('no Joliet file names in {}'.format(path))
+        self.walk(root, '')
+
+    def walk(self, record, prefix):
+        lba, size = struct.unpack_from('<I', record, 2)[0], struct.unpack_from('<I', record, 10)[0]
+        self.file.seek(lba * 2048)
+        data = self.file.read(size)
+        pos = 0
+        while pos < len(data):
+            length = data[pos]
+            if length == 0:
+                pos = (pos // 2048 + 1) * 2048
+                continue
+            entry = data[pos:pos + length]
+            pos += length
+            name = entry[33:33 + entry[32]]
+            if name in (b'\0', b'\1'):
+                continue
+            path = prefix + name.decode('utf-16-be').split(';')[0]
+            if entry[25] & 2:
+                self.walk(entry, path + '\\')
+            else:
+                self.files[path.lower()] = (path, struct.unpack_from('<I', entry, 2)[0] * 2048,
+                                            struct.unpack_from('<I', entry, 10)[0])
+
+    def open(self, rel):
+        # the file at rel (matched case-insensitively), or None
+        found = self.files.get(rel.replace('/', '\\').strip('\\').lower())
+        return SubFile(self.file, found[1], found[2]) if found else None
+
+    def close(self):
+        self.file.close()
+
+
+CD_INSTALLERS = ['install.exe', 'setup.mpq']
+
+
+def open_media(path):
+    # Installation media: a CD's installer (an MPQ archive, e.g. StarCraft's
+    # INSTALL.EXE), or a CD image. Returns (installer archive, CdImage or None).
+    if not is_cd_image(path):
+        return MpqArchive(path), None
+    cd = CdImage(path)
+    for name in CD_INSTALLERS:
+        file = cd.open(name)
+        if file is None:
+            continue
+        try:
+            return MpqArchive(file), cd
+        except ValueError:
+            continue
+    raise ValueError('no installer ({}) found in {}'.format(', '.join(CD_INSTALLERS), path))
+
+
 # Game directories
 
 def game_path(game_dir, rel):
@@ -607,13 +761,31 @@ INS_STATEMENT = re.compile(r'''
 ''', re.MULTILINE | re.IGNORECASE | re.VERBOSE)
 
 
-def install(mpq_path, out_dir, script='SetupDat\\Inst_Files.ins'):
+def install(media_path, out_dir, script='SetupDat\\Inst_Files.ins'):
     # Copies the files the installer script installs to $(InstallPath) into
     # out_dir. Skipped: files the installer adds to an MPQ (backups, encrypted
     # key files; see starcraft_key()), files the game creates, and files for
-    # other directories (e.g. the uninstaller in $(WinDir)).
-    archive = MpqArchive(mpq_path)
+    # other directories (e.g. the uninstaller in $(WinDir)). Files that aren't
+    # in the installer archive are copied from the CD (Warcraft III: War3.mpq,
+    # the movies), when media_path is a CD image.
+    archive, cd = open_media(media_path)
     variables = {}
+
+    def copy(src, n, path):
+        name = n if src in ('.', '') else src + '\\' + n
+        if cd is None or archive.has(name):
+            write_file(path, archive.read(name))
+            return
+        file = cd.open(name)
+        if file is None:
+            raise KeyError(name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            while True:
+                data = file.read(1 << 24)
+                if not data:
+                    break
+                f.write(data)
 
     def expand(text):
         text = re.sub(r'\$\((\w+)\)', lambda m: variables.get(m.group(1), m.group(0)), text)
@@ -639,13 +811,14 @@ def install(mpq_path, out_dir, script='SetupDat\\Inst_Files.ins'):
                 sub = expand(dest[len('$(InstallPath)'):]).strip('\\')
                 for line in m.group('body').splitlines():
                     line = line.strip()
-                    names = file_list(line[1:]) if line.startswith('@') else [line] if line else []
+                    names = file_list(line[1:]) if line.startswith('@') else [line.strip('"')] if line else []
                     for n in names:
-                        data = archive.read(n if src == '.' else src + '\\' + n)
-                        write_file(game_path(out_dir, sub + '\\' + n if sub else n), data)
+                        copy(src, n, game_path(out_dir, sub + '\\' + n if sub else n))
 
     run(script)
     archive.close()
+    if cd is not None:
+        cd.close()
 
 
 # Patches
@@ -669,13 +842,30 @@ def bnupdate_lists(patch):
     return patch_rt, copy
 
 
-def bnupdate(patch_path, game_dir):
+def media_original(media, path, crc):
+    # a file with the base name of path and the given crc in the installers of media
+    # (e.g. the Warcraft III 1.00 files its installer backs up into War3.mpq)
+    base = path.split('\\')[-1].lower()
+    for archive, _ in media:
+        for n in archive.names():
+            if n.split('\\')[-1].lower() == base:
+                data = archive.read(n)
+                if zlib.crc32(data) == crc:
+                    return data
+    return None
+
+
+def bnupdate(patch_path, game_dir, media_paths=()):
     # Applies a bnupdate patch to an installed game: patches its files, adds
     # the maps from the patch's copy list and writes a new Patch_rt.mpq.
     # Diffs are matched to their originals by crc: installed files, and files
     # inside the game's MPQs (data archives, the CD archive, the old
-    # Patch_rt.mpq).
+    # Patch_rt.mpq), then files in the installers of media_paths.
     patch = MpqArchive(patch_path)
+    media = [open_media(p) for p in media_paths]
+    if patch.has('mpqs.lst'):
+        bnupdate_mpqs(patch, game_dir, media)
+        return
     archives = game_archives(game_dir)
     patch_rt, copy = bnupdate_lists(patch)
 
@@ -695,7 +885,10 @@ def bnupdate(patch_path, game_dir):
                     data = a.read(n)
                     if zlib.crc32(data) == crc:
                         return data
-        raise PatchError('no original for {}'.format(path))
+        data = media_original(media, path, crc)
+        if data is None:
+            raise PatchError('no original for {}'.format(path))
+        return data
 
     def patched(stored, path):
         data = patch.read(stored)
@@ -730,6 +923,75 @@ def bnupdate(patch_path, game_dir):
     if os.path.exists(old_patch_rt):
         os.remove(old_patch_rt)
     write_mpq(os.path.join(game_dir, 'Patch_rt.mpq'), entries.values())
+
+
+def bnupdate_mpqs(patch, game_dir, media):
+    # Warcraft III patches keep their files in MPQs inside the patch (listed in
+    # mpqs.lst). In each, patch.lst lists "path;stored name;locale" for the
+    # files of War3Patch.mpq, which is rebuilt from them (the patch's
+    # delete.lst removes the old one), then "path;stored name" for files in the
+    # game directory (hdfiles.lst copies those to the same paths). Diffs are
+    # against the files of the first release: installed files, files in
+    # War3.mpq, and the backups the installer adds to War3.mpq, which come from
+    # media.
+    archives = game_archives(game_dir)
+
+    def original(path, crc):
+        installed = game_path(game_dir, path)
+        if os.path.isfile(installed):
+            with open(installed, 'rb') as f:
+                data = f.read()
+            if zlib.crc32(data) == crc:
+                return data
+        for a in archives:
+            if a.has(path):
+                data = a.read(path)
+                if zlib.crc32(data) == crc:
+                    return data
+        data = media_original(media, path, crc)
+        if data is None:
+            raise PatchError('no original for {}'.format(path))
+        return data
+
+    def lines(archive, name):
+        # the lists end with a line '*'
+        text = archive.read(name).decode('latin-1').replace('\r', '')
+        rows = [l.strip() for l in text.split('\n')]
+        return [l for l in rows[:rows.index('*') if '*' in rows else len(rows)] if l]
+
+    files = {}
+    entries = {}
+    deleted = []
+    for mpq in lines(patch, 'mpqs.lst'):
+        inner = MpqArchive(io.BytesIO(patch.read(mpq.strip())))
+        for row in lines(inner, 'patch.lst'):
+            fields = row.split(';')
+            data = inner.read(fields[1])
+            kind, crc, _, _ = bnpatch_header(data)
+            new = bnpatch_apply(data, original(fields[0], crc) if kind != 1 else b'')
+            if len(fields) == 3:
+                entries[(fields[0].lower(), int(fields[2], 16))] = (fields[0], int(fields[2], 16), new)
+            else:
+                files[fields[0]] = new
+        if inner.has('delete.lst'):
+            deleted += [l.strip() for l in lines(inner, 'delete.lst')]
+        inner.close()
+    # bnupdate also replaces the patch notes
+    if patch.has('patch.txt'):
+        files['patch.txt'] = patch.read('patch.txt')
+
+    for a in archives:
+        a.close()
+    for _, cd in media:
+        if cd is not None:
+            cd.close()
+    patch.close()
+    for name in deleted:
+        if os.path.isfile(game_path(game_dir, name)):
+            os.remove(game_path(game_dir, name))
+    for rel, data in files.items():
+        write_file(game_path(game_dir, rel), data)
+    write_mpq(game_path(game_dir, 'War3Patch.mpq'), entries.values())
 
 
 def mpq_add(path, files):
@@ -787,6 +1049,22 @@ def starcraft_key(key, name, game_dir):
     mpq_add(game_path(game_dir, 'Patch_rt.mpq'), files)
 
 
+def warcraft3_key(key, name, game_dir):
+    # The installer encrypts font.gid, font.clh and font.ccd into War3.mpq
+    # (the same way as StarCraft's, but no fonts); they go into War3Patch.mpq
+    # instead, so War3.mpq stays the CD's copy. Run this after patching, as
+    # patches replace War3Patch.mpq.
+    key = re.sub(r'[-\s]', '', key).upper()
+    if not re.fullmatch(r'[0-9A-Z]{26}', key):
+        raise ValueError('not a Warcraft III CD key (26 letters and digits); check it for typos')
+    key = key.encode('latin-1') + b'\0'
+    name = name.strip().encode('latin-1') + b'\0'
+    mpq_add(game_path(game_dir, 'War3Patch.mpq'), {
+        'font\\font.gid': key_encrypt(key, FIXED_KEY),
+        'font\\font.clh': key_encrypt(name, FIXED_KEY),
+        'font\\font.ccd': key_encrypt(b'sgubon\0', key)})
+
+
 # Command line
 
 def main():
@@ -796,7 +1074,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
 
     p = commands.add_parser('install', help='copy the files the CD installer installs')
-    p.add_argument('installer', help='INSTALL.EXE from the CD (an MPQ archive)')
+    p.add_argument('installer', help='INSTALL.EXE from the CD (an MPQ archive), or a CD image')
     p.add_argument('game_dir', help='directory to install into')
     p.add_argument('--script', default='SetupDat\\Inst_Files.ins',
                    help='installer script listing the files (default: %(default)s)')
@@ -804,9 +1082,17 @@ def main():
     p = commands.add_parser('patch', help='apply an official bnupdate patch (e.g. SC-1170.exe)')
     p.add_argument('patch', help='the patch executable')
     p.add_argument('game_dir', help='installed game directory, patched in place')
+    p.add_argument('--cd', action='append', default=[], metavar='INSTALLER',
+                   help='installation media (as for install) to search for original files '
+                        'that the installer only keeps as backups; can be repeated')
 
     p = commands.add_parser('starcraft-key', help='write StarCraft\'s CD key files into Patch_rt.mpq')
     p.add_argument('key', help='CD key, e.g. 1234-56789-0123')
+    p.add_argument('name', help='owner name')
+    p.add_argument('game_dir', help='installed game directory')
+
+    p = commands.add_parser('warcraft3-key', help='write Warcraft III\'s CD key files into War3Patch.mpq')
+    p.add_argument('key', help='CD key, e.g. ABCDEF-GHIJ-KLMNOP-QRST-UVWXYZ')
     p.add_argument('name', help='owner name')
     p.add_argument('game_dir', help='installed game directory')
 
@@ -815,9 +1101,11 @@ def main():
         if args.command == 'install':
             install(args.installer, args.game_dir, args.script)
         elif args.command == 'patch':
-            bnupdate(args.patch, args.game_dir)
+            bnupdate(args.patch, args.game_dir, args.cd)
         elif args.command == 'starcraft-key':
             starcraft_key(args.key, args.name, args.game_dir)
+        elif args.command == 'warcraft3-key':
+            warcraft3_key(args.key, args.name, args.game_dir)
     except (OSError, KeyError, ValueError, PatchError) as e:
         sys.exit('blizzard: error: {}'.format(e))
 
