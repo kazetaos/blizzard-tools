@@ -761,7 +761,50 @@ INS_STATEMENT = re.compile(r'''
 ''', re.MULTILINE | re.IGNORECASE | re.VERBOSE)
 
 
-def install(media_path, out_dir, script='SetupDat\\Inst_Files.ins'):
+INSTALL_SCRIPT = 'SetupDat\\Inst_Files.ins'
+
+
+def installer_files(archive, script=INSTALL_SCRIPT):
+    # The files an installer script installs, as (destination directory, flags,
+    # [(file name, name in the installer archive or on the CD)]). Its DeleteFile
+    # statements are left out: they only remove an earlier patch's files, which
+    # the next patch replaces.
+    # $(InstallPath) and other variables the installer sets are left in the paths.
+    # locprefix is the directory of the files in another language than the
+    # installed Reign of Chaos (The Frozen Throne); they're all in English here.
+    variables = {'locprefix': ''}
+
+    def expand(text):
+        text = re.sub(r'\$\((\w+)\)', lambda m: variables.get(m.group(1).lower(), m.group(0)), text)
+        return text.replace('"', '').strip()
+
+    def file_list(name):
+        text = archive.read(name).decode('latin-1')
+        return [l.strip().strip('"') for l in text.splitlines() if l.strip()]
+
+    def run(name):
+        text = re.sub(r'//[^\n]*', '', archive.read(name).decode('latin-1').replace('\r', ''))
+        for m in INS_STATEMENT.finditer(text):
+            if m.group('var'):
+                variables[m.group('var').lower()] = expand(m.group('value'))
+            elif m.group('include'):
+                yield from run(m.group('include'))
+            else:
+                src = expand(m.group('src'))
+                names = []
+                for line in m.group('body').splitlines():
+                    line = line.strip()
+                    if line.startswith('@'):
+                        names += file_list(line[1:])
+                    elif line and not line.startswith('('):  # (name EncryptKey ...), (name Link)
+                        names.append(line.strip('"'))
+                yield (expand(m.group('dest')), m.group('flags').lower().split(),
+                       [(n, n if src in ('.', '') else src + '\\' + n) for n in names])
+
+    yield from run(script)
+
+
+def install(media_path, out_dir, script=INSTALL_SCRIPT):
     # Copies the files the installer script installs to $(InstallPath) into
     # out_dir. Skipped: files the installer adds to an MPQ (backups, encrypted
     # key files; see starcraft_key()), files the game creates, and files for
@@ -769,10 +812,8 @@ def install(media_path, out_dir, script='SetupDat\\Inst_Files.ins'):
     # in the installer archive are copied from the CD (Warcraft III: War3.mpq,
     # the movies), when media_path is a CD image.
     archive, cd = open_media(media_path)
-    variables = {}
 
-    def copy(src, n, path):
-        name = n if src in ('.', '') else src + '\\' + n
+    def copy(name, path):
         if cd is None or archive.has(name):
             write_file(path, archive.read(name))
             return
@@ -787,35 +828,13 @@ def install(media_path, out_dir, script='SetupDat\\Inst_Files.ins'):
                     break
                 f.write(data)
 
-    def expand(text):
-        text = re.sub(r'\$\((\w+)\)', lambda m: variables.get(m.group(1), m.group(0)), text)
-        return text.replace('"', '').strip()
-
-    def file_list(name):
-        text = archive.read(name).decode('latin-1')
-        return [l.strip().strip('"') for l in text.splitlines() if l.strip()]
-
-    def run(name):
-        text = re.sub(r'//[^\n]*', '', archive.read(name).decode('latin-1').replace('\r', ''))
-        for m in INS_STATEMENT.finditer(text):
-            if m.group('var'):
-                variables[m.group('var')] = expand(m.group('value'))
-            elif m.group('include'):
-                run(m.group('include'))
-            else:
-                dest = m.group('dest')
-                flags = m.group('flags').lower().split()
-                if not dest.startswith('$(InstallPath)') or 'created' in flags or 'creatempq' in flags:
-                    continue
-                src = expand(m.group('src'))
-                sub = expand(dest[len('$(InstallPath)'):]).strip('\\')
-                for line in m.group('body').splitlines():
-                    line = line.strip()
-                    names = file_list(line[1:]) if line.startswith('@') else [line.strip('"')] if line else []
-                    for n in names:
-                        copy(src, n, game_path(out_dir, sub + '\\' + n if sub else n))
-
-    run(script)
+    for dest, flags, names in installer_files(archive, script):
+        if not dest.startswith('$(InstallPath)'):
+            continue
+        sub = dest[len('$(InstallPath)'):].strip('\\')
+        if 'created' not in flags and 'creatempq' not in flags:
+            for n, name in names:
+                copy(name, game_path(out_dir, sub + '\\' + n if sub else n))
     archive.close()
     if cd is not None:
         cd.close()
@@ -847,7 +866,12 @@ def media_original(media, path, crc):
     # (e.g. the Warcraft III 1.00 files its installer backs up into War3.mpq)
     base = path.split('\\')[-1].lower()
     for archive, _ in media:
-        for n in archive.names():
+        names = archive.names()
+        if not names:
+            # no list of its files (The Frozen Throne): those its script installs
+            names = sorted({name for _, _, files in installer_files(archive)
+                            for _, name in files if archive.has(name)})
+        for n in names:
             if n.split('\\')[-1].lower() == base:
                 data = archive.read(n)
                 if zlib.crc32(data) == crc:
@@ -1049,20 +1073,27 @@ def starcraft_key(key, name, game_dir):
     mpq_add(game_path(game_dir, 'Patch_rt.mpq'), files)
 
 
-def warcraft3_key(key, name, game_dir):
-    # The installer encrypts font.gid, font.clh and font.ccd into War3.mpq
-    # (the same way as StarCraft's, but no fonts); they go into War3Patch.mpq
-    # instead, so War3.mpq stays the CD's copy. Run this after patching, as
-    # patches replace War3Patch.mpq.
+def warcraft3_key(key, name, game_dir, expansion=False):
+    # The installers encrypt font.gid (the key), font.exp (The Frozen Throne's
+    # key), font.clh (the name) and font.ccd into War3.mpq and War3x.mpq (the
+    # same way as StarCraft's, but no fonts). They're written as files in the
+    # game directory instead, so the archives stay as they are. The game reads
+    # them from there if "Allow Local Files" is 1 in
+    # HKCU\\Software\\Blizzard Entertainment\\Warcraft III.
+    # The Frozen Throne needs both keys; its own is only font.exp.
     key = re.sub(r'[-\s]', '', key).upper()
     if not re.fullmatch(r'[0-9A-Z]{26}', key):
         raise ValueError('not a Warcraft III CD key (26 letters and digits); check it for typos')
     key = key.encode('latin-1') + b'\0'
     name = name.strip().encode('latin-1') + b'\0'
-    mpq_add(game_path(game_dir, 'War3Patch.mpq'), {
-        'font\\font.gid': key_encrypt(key, FIXED_KEY),
-        'font\\font.clh': key_encrypt(name, FIXED_KEY),
-        'font\\font.ccd': key_encrypt(b'sgubon\0', key)})
+    if expansion:
+        files = {'font.exp': key_encrypt(key, FIXED_KEY)}
+    else:
+        files = {'font.gid': key_encrypt(key, FIXED_KEY),
+                 'font.clh': key_encrypt(name, FIXED_KEY),
+                 'font.ccd': key_encrypt(b'sgubon\0', key)}
+    for file, data in files.items():
+        write_file(game_path(game_dir, 'font\\' + file), data)
 
 
 # Command line
@@ -1091,7 +1122,8 @@ def main():
     p.add_argument('name', help='owner name')
     p.add_argument('game_dir', help='installed game directory')
 
-    p = commands.add_parser('warcraft3-key', help='write Warcraft III\'s CD key files into War3Patch.mpq')
+    p = commands.add_parser('warcraft3-key', help='write Warcraft III\'s CD key files into font\\ (needs "Allow Local Files")')
+    p.add_argument('--expansion', action='store_true', help='the key is The Frozen Throne\'s')
     p.add_argument('key', help='CD key, e.g. ABCDEF-GHIJ-KLMNOP-QRST-UVWXYZ')
     p.add_argument('name', help='owner name')
     p.add_argument('game_dir', help='installed game directory')
@@ -1105,7 +1137,7 @@ def main():
         elif args.command == 'starcraft-key':
             starcraft_key(args.key, args.name, args.game_dir)
         elif args.command == 'warcraft3-key':
-            warcraft3_key(args.key, args.name, args.game_dir)
+            warcraft3_key(args.key, args.name, args.game_dir, args.expansion)
     except (OSError, KeyError, ValueError, PatchError) as e:
         sys.exit('blizzard: error: {}'.format(e))
 
